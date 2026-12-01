@@ -167,6 +167,10 @@ class BotInspector
         $pending = (int) ($info['pending_update_count'] ?? 0);
         $now = time();
 
+        if ($url === '' && strtolower((string) config('bot.api_server.mode', 'webhook')) === 'websocket') {
+            return $this->subscriptionHealth($connection);
+        }
+
         if ($url === '') {
             return [
                 'status' => 'inactive',
@@ -240,6 +244,56 @@ class BotInspector
         return [
             'status' => in_array('error', $levels, true) ? 'error' : (in_array('warning', $levels, true) ? 'warning' : 'healthy'),
             'score' => max(0, $score),
+            'issues' => $issues,
+        ];
+    }
+
+    /**
+     * The health of a bot that receives its updates over a WebSocket subscription (API_MODE=websocket).
+     *
+     * @param  string  $connection
+     * @return array{status: string, score: int, issues: array<int, array{level: string, title: string, detail: string}>}
+     */
+    protected function subscriptionHealth(string $connection): array
+    {
+        $response = $this->call($connection, 'getWebsocketInfo');
+
+        if (! ($response['ok'] ?? false)) {
+            return ['status' => 'error', 'score' => 0, 'issues' => [[
+                'level' => 'error',
+                'title' => 'WebSocket subscription unknown',
+                'detail' => $response['description'] ?? 'The getWebsocketInfo call failed. WebSocket subscriptions need the LaraGram API Server.',
+            ]]];
+        }
+
+        $info = (array) ($response['result'] ?? []);
+        $pending = (int) ($info['pending_update_count'] ?? 0);
+
+        if (empty($info['is_active'])) {
+            $reason = $info['last_close_reason'] ?? null;
+
+            return ['status' => 'warning', 'score' => 40, 'issues' => [[
+                'level' => 'warning',
+                'title' => 'No WebSocket subscription is active',
+                'detail' => ($reason ? "The last one closed: {$reason}. " : '')."{$pending} updates wait for it. Start the server (php laragram surge:start, or serve) to receive them.",
+            ]]];
+        }
+
+        $issues = [];
+        $warning = (int) config('sentinel.webhook.pending_warning', 50);
+        $critical = (int) config('sentinel.webhook.pending_critical', 500);
+
+        if ($pending >= $critical) {
+            $issues[] = ['level' => 'error', 'title' => "{$pending} updates waiting", 'detail' => 'Updates pile up faster than your bot answers them.'];
+        } elseif ($pending >= $warning) {
+            $issues[] = ['level' => 'warning', 'title' => "{$pending} updates waiting", 'detail' => 'The bot confirms its updates slower than they arrive.'];
+        }
+
+        $levels = array_column($issues, 'level');
+
+        return [
+            'status' => in_array('error', $levels, true) ? 'error' : (in_array('warning', $levels, true) ? 'warning' : 'healthy'),
+            'score' => in_array('error', $levels, true) ? 60 : (in_array('warning', $levels, true) ? 85 : 100),
             'issues' => $issues,
         ];
     }
